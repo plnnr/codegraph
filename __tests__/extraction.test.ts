@@ -10881,6 +10881,558 @@ resource "aws_instance" "x" {
   });
 });
 
+describe('SQL Extraction', () => {
+  describe('Language detection', () => {
+    it('should detect .sql and .ddl files', () => {
+      expect(detectLanguage('schema.sql')).toBe('sql');
+      expect(detectLanguage('migrations/001_init.ddl')).toBe('sql');
+    });
+
+    it('should report SQL as supported', () => {
+      expect(isLanguageSupported('sql')).toBe(true);
+      expect(getSupportedLanguages()).toContain('sql');
+    });
+  });
+
+  describe('CREATE TABLE', () => {
+    it('extracts a schema-qualified table with columns and an inline FK reference', () => {
+      const code = `
+CREATE TABLE reporting.users (
+  id serial PRIMARY KEY,
+  org_id int REFERENCES orgs(id)
+);
+`;
+      const result = extractFromSource('schema.sql', code);
+      const table = result.nodes.find((n) => n.kind === 'class' && n.name === 'users');
+      expect(table).toBeDefined();
+      expect(table?.qualifiedName).toBe('reporting.users');
+      expect(table?.signature).toBe('CREATE TABLE reporting.users');
+
+      const cols = result.nodes.filter((n) => n.kind === 'field').map((n) => n.name).sort();
+      expect(cols).toEqual(['id', 'org_id']);
+
+      const refs = result.unresolvedReferences.filter((r) => r.referenceKind === 'references');
+      expect(refs.some((r) => r.referenceName === 'orgs')).toBe(true);
+    });
+
+    it('extracts a named-constraint FK reference (CONSTRAINT ... FOREIGN KEY ... REFERENCES)', () => {
+      const code = `
+CREATE TABLE line_items (
+  id serial PRIMARY KEY,
+  order_id int,
+  CONSTRAINT fk_order FOREIGN KEY (order_id) REFERENCES sales.orders(id)
+);
+`;
+      const result = extractFromSource('schema.sql', code);
+      const refs = result.unresolvedReferences.filter((r) => r.referenceKind === 'references');
+      expect(refs.some((r) => r.referenceName === 'sales.orders')).toBe(true);
+    });
+
+    it('strips quoting from double-quoted, backticked, and bracketed multi-word identifiers', () => {
+      const variants = [
+        'CREATE TABLE "Order Items" (id int);',
+        'CREATE TABLE `Order Items` (id int);',
+        'CREATE TABLE [Order Items] (id int);',
+      ];
+      for (const code of variants) {
+        const result = extractFromSource('schema.sql', code);
+        const table = result.nodes.find((n) => n.kind === 'class');
+        expect(table?.name).toBe('Order Items');
+      }
+    });
+
+    it('extracts a single-word bracket-quoted identifier (T-SQL [Orders])', () => {
+      const result = extractFromSource('schema.sql', 'CREATE TABLE [Orders] (id int);');
+      const table = result.nodes.find((n) => n.kind === 'class');
+      expect(table?.name).toBe('Orders');
+    });
+  });
+
+  describe('CREATE VIEW', () => {
+    it('extracts a view and de-duplicated table references from JOIN + subquery', () => {
+      const code = `
+CREATE VIEW v AS
+SELECT u.id FROM users u
+JOIN orders o ON o.user_id = u.id
+WHERE EXISTS (SELECT 1 FROM audit a WHERE a.user_id = u.id)
+  AND u.id IN (SELECT user_id FROM orders);
+`;
+      const result = extractFromSource('view.sql', code);
+      const view = result.nodes.find((n) => n.kind === 'class' && n.name === 'v');
+      expect(view).toBeDefined();
+      expect(view?.signature).toBe('CREATE VIEW v');
+
+      const refNames = result.unresolvedReferences
+        .filter((r) => r.referenceKind === 'references')
+        .map((r) => r.referenceName);
+      expect(refNames.filter((n) => n === 'users')).toHaveLength(1);
+      expect(refNames.filter((n) => n === 'orders')).toHaveLength(1);
+      expect(refNames.filter((n) => n === 'audit')).toHaveLength(1);
+    });
+  });
+
+  describe('CREATE FUNCTION / PROCEDURE', () => {
+    it('extracts a dollar-quoted PL/pgSQL function, skipping builtins but keeping user calls', () => {
+      const code = `
+CREATE FUNCTION reporting.total_for(uid int) RETURNS int AS $$
+BEGIN
+  RETURN (SELECT COUNT(*) FROM orders WHERE user_id = uid) + helper_fn(uid);
+END;
+$$ LANGUAGE plpgsql;
+`;
+      const result = extractFromSource('fn.sql', code);
+      const fn = result.nodes.find((n) => n.kind === 'function' && n.name === 'total_for');
+      expect(fn).toBeDefined();
+      expect(fn?.qualifiedName).toBe('reporting.total_for');
+      expect(fn?.signature).toContain('CREATE FUNCTION reporting.total_for');
+
+      const calls = result.unresolvedReferences.filter((r) => r.referenceKind === 'calls');
+      expect(calls.some((r) => r.referenceName.toLowerCase() === 'count')).toBe(false);
+      expect(calls.some((r) => r.referenceName === 'helper_fn')).toBe(true);
+
+      const refs = result.unresolvedReferences.filter((r) => r.referenceKind === 'references');
+      expect(refs.some((r) => r.referenceName === 'orders')).toBe(true);
+    });
+
+    it('extracts a T-SQL procedure (AS BEGIN ... END) with DELETE target', () => {
+      const code = `
+CREATE PROCEDURE dbo.purge_old_orders
+AS
+BEGIN
+  DELETE FROM orders WHERE created_at < '2020-01-01';
+END;
+`;
+      const result = extractFromSource('proc.sql', code);
+      const proc = result.nodes.find((n) => n.kind === 'function' && n.name === 'purge_old_orders');
+      expect(proc).toBeDefined();
+      expect(proc?.qualifiedName).toBe('dbo.purge_old_orders');
+
+      const refs = result.unresolvedReferences.filter(
+        (r) => r.fromNodeId === proc!.id && r.referenceKind === 'references'
+      );
+      expect(refs.some((r) => r.referenceName === 'orders')).toBe(true);
+    });
+
+    it('emits CALL/EXEC procedure-call edges and skips dynamic SQL', () => {
+      const pg = `
+CREATE PROCEDURE caller() LANGUAGE plpgsql AS $$
+BEGIN
+  CALL do_work();
+  CALL schema.do_work(1);
+END;
+$$;
+`;
+      const pgResult = extractFromSource('pg_caller.sql', pg);
+      const pgCaller = pgResult.nodes.find((n) => n.kind === 'function' && n.name === 'caller');
+      expect(pgCaller).toBeDefined();
+      const pgCalls = pgResult.unresolvedReferences.filter(
+        (r) => r.fromNodeId === pgCaller!.id && r.referenceKind === 'calls'
+      );
+      expect(pgCalls.some((r) => r.referenceName === 'do_work')).toBe(true);
+      expect(pgCalls.some((r) => r.referenceName === 'schema.do_work')).toBe(true);
+
+      const tsql = `
+CREATE PROCEDURE dbo.caller
+AS
+BEGIN
+  EXEC dbo.DoWork;
+  EXECUTE dbo.DoWork;
+  EXEC(@sql);
+  EXEC @variable;
+  -- EXEC ignore_me
+  PRINT 'EXEC ignore_me';
+END;
+`;
+      const tsqlResult = extractFromSource('tsql_caller.sql', tsql);
+      const tsqlCaller = tsqlResult.nodes.find((n) => n.kind === 'function' && n.name === 'caller');
+      expect(tsqlCaller).toBeDefined();
+      const tsqlCalls = tsqlResult.unresolvedReferences.filter(
+        (r) => r.fromNodeId === tsqlCaller!.id && r.referenceKind === 'calls'
+      );
+      expect(tsqlCalls.some((r) => r.referenceName.toLowerCase() === 'dbo.dowork')).toBe(true);
+      expect(tsqlCalls.filter((r) => r.referenceName.toLowerCase() === 'dbo.dowork')).toHaveLength(1);
+      expect(tsqlCalls.some((r) => /ignore_me/i.test(r.referenceName))).toBe(false);
+      expect(tsqlCalls.some((r) => r.referenceName.includes('@'))).toBe(false);
+    });
+
+    it('emits INSERT/UPDATE/DELETE/TRUNCATE targets from routine bodies', () => {
+      const code = `
+CREATE FUNCTION body_writes() RETURNS void AS $$
+BEGIN
+  INSERT INTO audit(id) VALUES (1);
+  UPDATE users SET value = 1;
+  DELETE FROM old_rows;
+  TRUNCATE staging;
+END;
+$$ LANGUAGE plpgsql;
+`;
+      const result = extractFromSource('writes.sql', code);
+      const fn = result.nodes.find((n) => n.kind === 'function' && n.name === 'body_writes');
+      expect(fn).toBeDefined();
+      const refs = result.unresolvedReferences
+        .filter((r) => r.fromNodeId === fn!.id && r.referenceKind === 'references')
+        .map((r) => r.referenceName)
+        .sort();
+      expect(refs).toEqual(['audit', 'old_rows', 'staging', 'users']);
+    });
+
+    it('keeps qualified project functions whose bare name is a builtin', () => {
+      const code = `
+CREATE FUNCTION f() RETURNS int AS $$
+BEGIN
+  RETURN app.count() + reporting.now() + COUNT(*);
+END;
+$$ LANGUAGE plpgsql;
+`;
+      const result = extractFromSource('builtins.sql', code);
+      const calls = result.unresolvedReferences.filter((r) => r.referenceKind === 'calls');
+      expect(calls.some((r) => r.referenceName === 'app.count')).toBe(true);
+      expect(calls.some((r) => r.referenceName === 'reporting.now')).toBe(true);
+      expect(calls.some((r) => r.referenceName.toLowerCase() === 'count')).toBe(false);
+    });
+  });
+
+  describe('CTE alias suppression', () => {
+    it('does not emit physical-table refs for CTE aliases (single, chained, nested)', () => {
+      const single = `
+CREATE VIEW v AS
+WITH recent AS (SELECT * FROM base)
+SELECT * FROM recent;
+`;
+      const singleResult = extractFromSource('cte_single.sql', single);
+      const singleRefs = singleResult.unresolvedReferences
+        .filter((r) => r.referenceKind === 'references')
+        .map((r) => r.referenceName);
+      expect(singleRefs).toContain('base');
+      expect(singleRefs).not.toContain('recent');
+
+      const chained = `
+CREATE VIEW chained AS
+WITH a AS (SELECT * FROM t1),
+     b AS (SELECT * FROM a JOIN t2 ON true)
+SELECT * FROM b;
+`;
+      const chainedResult = extractFromSource('cte_chained.sql', chained);
+      const chainedRefs = chainedResult.unresolvedReferences
+        .filter((r) => r.referenceKind === 'references')
+        .map((r) => r.referenceName)
+        .sort();
+      expect(chainedRefs).toEqual(['t1', 't2']);
+
+      const nested = `
+CREATE VIEW nested AS
+WITH outer_cte AS (
+  SELECT * FROM (
+    WITH inner_cte AS (SELECT * FROM physical)
+    SELECT * FROM inner_cte
+  ) x
+)
+SELECT * FROM outer_cte;
+`;
+      const nestedResult = extractFromSource('cte_nested.sql', nested);
+      const nestedRefs = nestedResult.unresolvedReferences
+        .filter((r) => r.referenceKind === 'references')
+        .map((r) => r.referenceName);
+      expect(nestedRefs).toEqual(['physical']);
+    });
+
+    it('treats a forward CTE name in a non-recursive WITH as a physical relation', () => {
+      // In non-recursive WITH, later aliases are not visible to earlier CTEs —
+      // `FROM b` inside `a` is an external relation named b, not the later CTE.
+      const code = `
+CREATE VIEW v AS
+WITH a AS (SELECT * FROM b),
+     b AS (SELECT * FROM physical)
+SELECT * FROM a;
+`;
+      const result = extractFromSource('cte_forward.sql', code);
+      const refs = result.unresolvedReferences
+        .filter((r) => r.referenceKind === 'references')
+        .map((r) => r.referenceName)
+        .sort();
+      expect(refs).toEqual(['b', 'physical']);
+    });
+
+    it('suppresses self-reference only for WITH RECURSIVE', () => {
+      const nonRecursive = `
+CREATE VIEW v AS
+WITH t AS (SELECT * FROM t)
+SELECT * FROM t;
+`;
+      const nonRec = extractFromSource('cte_self.sql', nonRecursive);
+      const nonRecRefs = nonRec.unresolvedReferences
+        .filter((r) => r.referenceKind === 'references')
+        .map((r) => r.referenceName);
+      // Non-recursive: body `FROM t` is an external relation, outer SELECT uses the CTE.
+      expect(nonRecRefs).toEqual(['t']);
+
+      const recursive = `
+CREATE VIEW v AS
+WITH RECURSIVE t AS (
+  SELECT * FROM seed
+  UNION ALL
+  SELECT * FROM t
+)
+SELECT * FROM t;
+`;
+      const rec = extractFromSource('cte_recursive.sql', recursive);
+      const recRefs = rec.unresolvedReferences
+        .filter((r) => r.referenceKind === 'references')
+        .map((r) => r.referenceName)
+        .sort();
+      expect(recRefs).toEqual(['seed']);
+    });
+  });
+
+  describe('T-SQL ALTER / CREATE OR ALTER PROCEDURE', () => {
+    it('recovers ALTER PROCEDURE after a stub CREATE and scans the sibling BEGIN block', () => {
+      // First Responder Kit shape: dynamic stub CREATE, then ALTER PROCEDURE
+      // for the real body. The grammar collapses ALTER to ERROR; the BEGIN…END
+      // lands as a sibling `block`.
+      const code = `
+IF OBJECT_ID('dbo.sp_Blitz') IS NULL
+  EXEC ('CREATE PROCEDURE dbo.sp_Blitz AS RETURN 0;');
+GO
+
+ALTER PROCEDURE [dbo].[sp_Blitz]
+    @Help TINYINT = 0 ,
+    @SkipChecksTable NVARCHAR(256) = NULL
+AS
+BEGIN
+    SELECT 1 FROM dbo.SkipChecks;
+    EXEC dbo.sp_BlitzWho;
+END;
+GO
+`;
+      const result = extractFromSource('frk_alter.sql', code);
+      const proc = result.nodes.find((n) => n.kind === 'function' && n.name === 'sp_Blitz');
+      expect(proc).toBeDefined();
+      expect(proc!.qualifiedName.toLowerCase()).toBe('dbo.sp_blitz');
+      expect(proc!.signature?.toUpperCase()).toContain('ALTER PROCEDURE');
+
+      const refs = result.unresolvedReferences.filter((r) => r.fromNodeId === proc!.id);
+      expect(refs.some((r) => r.referenceKind === 'references' && r.referenceName.toLowerCase() === 'dbo.skipchecks')).toBe(true);
+      expect(refs.some((r) => r.referenceKind === 'calls' && r.referenceName.toLowerCase() === 'dbo.sp_blitzwho')).toBe(true);
+    });
+
+    it('extracts CREATE OR ALTER PROCEDURE as a function symbol', () => {
+      const code = `
+CREATE OR ALTER PROCEDURE [dbo].[sp_BlitzWho]
+AS
+BEGIN
+  SELECT 1 FROM dbo.WhoSessions;
+END;
+`;
+      const result = extractFromSource('create_or_alter.sql', code);
+      const proc = result.nodes.find((n) => n.kind === 'function' && n.name === 'sp_BlitzWho');
+      expect(proc).toBeDefined();
+      expect(proc!.qualifiedName.toLowerCase()).toBe('dbo.sp_blitzwho');
+    });
+  });
+
+  describe('CALL/EXEC precision', () => {
+    it('rejects privilege / impersonation / dynamic EXECUTE forms', () => {
+      const code = `
+CREATE PROCEDURE dbo.safe_proc
+AS
+BEGIN
+  EXECUTE AS USER = 'alice';
+  GRANT EXECUTE ON FUNCTION helper TO role_a;
+  DENY EXECUTE ON FUNCTION helper TO role_b;
+  REVOKE EXECUTE ON FUNCTION helper FROM role_c;
+  EXECUTE IMMEDIATE 'SELECT 1';
+  EXEC(@sql);
+  EXEC @variable;
+END;
+`;
+      const result = extractFromSource('exec_false.sql', code);
+      const proc = result.nodes.find((n) => n.kind === 'function' && n.name === 'safe_proc');
+      expect(proc).toBeDefined();
+      const calls = result.unresolvedReferences
+        .filter((r) => r.fromNodeId === proc!.id && r.referenceKind === 'calls')
+        .map((r) => r.referenceName.toLowerCase())
+        .sort();
+      expect(calls).toEqual([]);
+    });
+
+    it('emits static CALL/EXEC/EXECUTE with callee column coordinates', () => {
+      const code = `
+CREATE PROCEDURE dbo.caller
+AS
+BEGIN
+  EXEC dbo.DoWork;
+  EXECUTE dbo.DoWork;
+END;
+`;
+      const result = extractFromSource('exec_coords.sql', code);
+      const proc = result.nodes.find((n) => n.kind === 'function' && n.name === 'caller');
+      expect(proc).toBeDefined();
+      const calls = result.unresolvedReferences.filter(
+        (r) => r.fromNodeId === proc!.id && r.referenceKind === 'calls'
+      );
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.referenceName.toLowerCase()).toBe('dbo.dowork');
+      // Column must point at the callee identifier, not the EXEC/EXECUTE keyword.
+      const lines = code.split('\n');
+      const execLineIdx = lines.findIndex((l) => /EXEC\s+dbo\.DoWork/i.test(l));
+      expect(execLineIdx).toBeGreaterThan(0);
+      const calleeCol = lines[execLineIdx]!.indexOf('dbo.DoWork');
+      expect(calls[0]!.line).toBe(execLineIdx + 1);
+      expect(calls[0]!.column).toBe(calleeCol);
+    });
+
+    it('attributes CALL edges per recovered declaration inside a shared ERROR blob', () => {
+      const code = `
+CREATE PROCEDURE first() LANGUAGE plpgsql AS $$
+BEGIN
+  CALL alpha();
+END;
+$$;
+
+CREATE PROCEDURE second() LANGUAGE plpgsql AS $$
+BEGIN
+  CALL beta();
+END;
+$$;
+`;
+      const result = extractFromSource('error_blob.sql', code);
+      const first = result.nodes.find((n) => n.kind === 'function' && n.name === 'first');
+      const second = result.nodes.find((n) => n.kind === 'function' && n.name === 'second');
+      expect(first).toBeDefined();
+      expect(second).toBeDefined();
+
+      const callsOf = (id: string) =>
+        result.unresolvedReferences
+          .filter((r) => r.fromNodeId === id && r.referenceKind === 'calls')
+          .map((r) => r.referenceName)
+          .sort();
+      expect(callsOf(first!.id)).toEqual(['alpha']);
+      expect(callsOf(second!.id)).toEqual(['beta']);
+
+      // Recovered symbols should not all share the enclosing ERROR's start line
+      // when headers sit on different lines.
+      expect(first!.startLine).not.toBe(second!.startLine);
+    });
+  });
+
+  describe('CREATE TRIGGER', () => {
+    it('extracts a Postgres trigger with column-list interleave and EXECUTE FUNCTION', () => {
+      const code = `
+CREATE TRIGGER trg BEFORE UPDATE OF a, b ON t FOR EACH ROW EXECUTE FUNCTION fn();
+`;
+      const result = extractFromSource('trigger.sql', code);
+      const trg = result.nodes.find((n) => n.kind === 'function' && n.name === 'trg');
+      expect(trg).toBeDefined();
+
+      const refs = result.unresolvedReferences.filter((r) => r.fromNodeId === trg!.id);
+      expect(refs.some((r) => r.referenceKind === 'references' && r.referenceName === 't')).toBe(true);
+      expect(refs.some((r) => r.referenceKind === 'calls' && r.referenceName === 'fn')).toBe(true);
+    });
+  });
+
+  describe('CREATE TYPE / CREATE SCHEMA', () => {
+    it('maps CREATE TYPE ... AS ENUM to enum, other CREATE TYPE to type_alias, CREATE SCHEMA to namespace', () => {
+      const code = `
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+CREATE TYPE pt AS (x int, y int);
+CREATE SCHEMA reporting;
+`;
+      const result = extractFromSource('types.sql', code);
+      expect(result.nodes.find((n) => n.name === 'mood')?.kind).toBe('enum');
+      expect(result.nodes.find((n) => n.name === 'pt')?.kind).toBe('type_alias');
+      const schema = result.nodes.find((n) => n.name === 'reporting');
+      expect(schema?.kind).toBe('namespace');
+    });
+  });
+
+  describe('Migration / DML file-level references', () => {
+    it('emits file-node references for ALTER/CREATE INDEX/INSERT without declaring symbols', () => {
+      const code = `
+ALTER TABLE users ADD COLUMN nickname text;
+CREATE INDEX idx_users_email ON users(email);
+INSERT INTO seeds (name) VALUES ('x');
+`;
+      const result = extractFromSource('migration.sql', code);
+      const symbolKinds = new Set(['class', 'function', 'enum', 'type_alias', 'namespace', 'field']);
+      expect(result.nodes.some((n) => symbolKinds.has(n.kind))).toBe(false);
+
+      const fileNode = result.nodes.find((n) => n.kind === 'file');
+      expect(fileNode).toBeDefined();
+      const refs = result.unresolvedReferences.filter((r) => r.fromNodeId === fileNode!.id);
+      expect(refs.some((r) => r.referenceName === 'users')).toBe(true);
+      expect(refs.some((r) => r.referenceName === 'seeds')).toBe(true);
+    });
+  });
+
+  describe('preParse dialect handling', () => {
+    it('parses a MySQL DELIMITER-wrapped procedure body', () => {
+      const code = `
+DELIMITER $$
+CREATE PROCEDURE do_thing()
+BEGIN
+  SELECT 1;
+END$$
+DELIMITER ;
+`;
+      const result = extractFromSource('mysql.sql', code);
+      const proc = result.nodes.find((n) => n.kind === 'function' && n.name === 'do_thing');
+      expect(proc).toBeDefined();
+    });
+
+    it('parses T-SQL GO-separated batches', () => {
+      const code = `
+CREATE TABLE a (id int);
+GO
+CREATE TABLE b (id int);
+GO
+`;
+      const result = extractFromSource('tsql.sql', code);
+      const names = result.nodes.filter((n) => n.kind === 'class').map((n) => n.name).sort();
+      expect(names).toEqual(['a', 'b']);
+    });
+
+    it('blanks Jinja templating so a dbt-style model parses cleanly', () => {
+      const code = `
+SELECT * FROM {{ ref('stg_orders') }} WHERE {{ 'true' }};
+`;
+      const result = extractFromSource('model.sql', code);
+      // No garbage refs derived from the blanked Jinja span.
+      expect(result.unresolvedReferences.some((r) => r.referenceName.includes('{{'))).toBe(false);
+      expect(result.unresolvedReferences.some((r) => r.referenceName.includes('ref('))).toBe(false);
+    });
+  });
+
+  describe('Error resilience', () => {
+    it('recovers a CREATE FUNCTION symbol from an unparseable body via header recovery', () => {
+      const code = `
+CREATE FUNCTION broken_fn() RETURNS void AS $$
+DECLARE x record;
+BEGIN
+  PERFORM something(x);
+  x := 1;
+END;
+$$ LANGUAGE plpgsql;
+`;
+      const result = extractFromSource('broken.sql', code);
+      const fn = result.nodes.find((n) => n.name === 'broken_fn');
+      expect(fn).toBeDefined();
+      expect(fn?.kind).toBe('function');
+    });
+
+    it('extracts both good statements around a single bad one', () => {
+      const code = `
+CREATE TABLE good_one (id int);
+!!! not valid sql at all !!!
+CREATE TABLE good_two (id int);
+`;
+      const result = extractFromSource('mixed.sql', code);
+      const names = result.nodes.filter((n) => n.kind === 'class').map((n) => n.name).sort();
+      expect(names).toContain('good_one');
+      expect(names).toContain('good_two');
+    });
+  });
+});
+
 // =============================================================================
 // ArkTS (HarmonyOS / OpenHarmony declarative UI — `.ets`)
 // =============================================================================

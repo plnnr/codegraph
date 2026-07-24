@@ -607,5 +607,35 @@
       "files": "~3390",
       "question": "How does programs.git.enable produce the final git config file in the user's home directory? Trace the flow from the git program module to the home-files machinery that links generated files into place."
     }
+  ],
+  "SQL": [
+    {
+      "name": "SQL-Server-First-Responder-Kit",
+      "repo": "https://github.com/BrentOzarULTD/SQL-Server-First-Responder-Kit",
+      "size": "Small",
+      "files": "~27",
+      "question": "How does sp_Blitz reach sp_ineachdb? Trace the call path and show where SkipChecks is consulted along the way."
+    },
+    {
+      "name": "tSQLt",
+      "repo": "https://github.com/tSQLt-org/tSQLt",
+      "size": "Medium",
+      "files": "~327",
+      "question": "How does tSQLt.Run reach the assertion that reports a failing test?"
+    },
+    {
+      "name": "citus",
+      "repo": "https://github.com/citusdata/citus",
+      "size": "Large",
+      "files": "~1370",
+      "question": "What references the pg_dist_partition catalog table across the SQL regression and upgrade scripts?"
+    },
+    {
+      "name": "jaffle-shop (control)",
+      "repo": "https://github.com/dbt-labs/jaffle-shop",
+      "size": "Small",
+      "files": "~15",
+      "question": "Control repo — confirms Jinja blanking yields clean parses, sane node counts, and zero garbage refs (full dbt {{ ref() }}/{{ source() }} lineage is the #88 follow-up, not asserted here)."
+    }
   ]
 }

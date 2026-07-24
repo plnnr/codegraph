@@ -2115,6 +2115,48 @@ export function matchReference(
     };
   }
 
+  // SQL identifiers are case-insensitive unless quoted. Resolve SQL refs through
+  // the lowercase index, gated to SQL nodes and to the kinds the referenceKind
+  // can actually mean (a table ref must never bind to a same-named function).
+  // Returning null (not falling through) is deliberate — the generic ladder
+  // below would happily bind a table named `orders` to a Python function
+  // `orders`; a wrong edge here is worse than none.
+  if (ref.language === 'sql') {
+    // Table/view deps (`references`) bind only to `class`. FK/view/routine
+    // table refs must not resolve to a same-named function, enum, type alias,
+    // or schema — those collisions are common in SQL scripts and a wrong edge
+    // is worse than none. Callable deps use `calls` → `function`.
+    //
+    // v1 folds ALL SQL identifiers case-insensitively (including ones that
+    // were quoted at the source). Preserving PostgreSQL `"Foo"` vs `"foo"`
+    // needs persisted quote metadata on nodes/refs — deferred.
+    const wantKinds = ref.referenceKind === 'calls'
+      ? new Set(['function'])
+      : new Set(['class']);
+    const refLower = ref.referenceName.toLowerCase();
+    const bareLower = refLower.split('.').pop()!;
+    let candidates = context.getNodesByLowerName(bareLower)
+      .filter((n) => n.language === 'sql' && wantKinds.has(n.kind));
+    if (refLower.includes('.')) {
+      candidates = candidates.filter((n) => n.qualifiedName.toLowerCase() === refLower);
+    }
+    if (candidates.length === 1) {
+      return { original: ref, targetNodeId: candidates[0]!.id, confidence: 0.9, resolvedBy: 'exact-match' };
+    }
+    if (candidates.length > 1) {
+      // Duplicate CREATEs of the same (bare or qualified) name across files —
+      // a migration re-declaring a table, or a genuine ambiguity. Only a
+      // same-file definition is a reliable enough signal to pick one; still
+      // ambiguous across files stays unresolved (acceptable v1; rename-chain
+      // threading across migrations is deferred).
+      const ordered = preferCallSiteFile(candidates, ref.filePath);
+      if (ordered[0]!.filePath === ref.filePath) {
+        return { original: ref, targetNodeId: ordered[0]!.id, confidence: 0.9, resolvedBy: 'exact-match' };
+      }
+    }
+    return null;
+  }
+
   // Try strategies in order of confidence
   let result: ResolvedRef | null;
 

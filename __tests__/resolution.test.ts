@@ -4978,4 +4978,118 @@ in
       expect(importedFilePaths('main.nix')).toEqual([]);
     });
   });
+
+  describe('SQL case-insensitive resolution', () => {
+    it('resolves a cross-file FK reference case-insensitively', async () => {
+      fs.writeFileSync(
+        path.join(tempDir, 'customers.sql'),
+        `CREATE TABLE customers (id serial PRIMARY KEY);\n`
+      );
+      fs.writeFileSync(
+        path.join(tempDir, 'orders.sql'),
+        `CREATE TABLE orders (\n  id serial PRIMARY KEY,\n  customer_id int REFERENCES Customers(id)\n);\n`
+      );
+
+      cg = await CodeGraph.init(tempDir, { index: true });
+      cg.resolveReferences();
+
+      const customers = cg.getNodesByKind('class').find((n) => n.name === 'customers');
+      expect(customers).toBeDefined();
+      const callers = cg.getCallers(customers!.id);
+      expect(callers.some((c) => c.node.name === 'orders')).toBe(true);
+    });
+
+    it('does not bind a table reference to a same-named SQL function (kind gate)', async () => {
+      fs.writeFileSync(
+        path.join(tempDir, 'fn.sql'),
+        `CREATE FUNCTION widgets() RETURNS int AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql;\n`
+      );
+      fs.writeFileSync(
+        path.join(tempDir, 'orders.sql'),
+        `CREATE TABLE orders (\n  id serial PRIMARY KEY,\n  widget_id int REFERENCES widgets(id)\n);\n`
+      );
+
+      cg = await CodeGraph.init(tempDir, { index: true });
+      cg.resolveReferences();
+
+      const fn = cg.getNodesByKind('function').find((n) => n.name === 'widgets');
+      expect(fn).toBeDefined();
+      // The `references` edge must never target the function — a table ref
+      // means a table/view, never a callable/type/schema.
+      const callers = cg.getCallers(fn!.id);
+      expect(callers.some((c) => c.node.name === 'orders')).toBe(false);
+    });
+
+    it('does not bind an FK/table ref to same-named enum, type_alias, or namespace', async () => {
+      fs.writeFileSync(
+        path.join(tempDir, 'kinds.sql'),
+        [
+          `CREATE TYPE widgets AS ENUM ('a');`,
+          `CREATE TYPE gadgets AS (x int);`,
+          `CREATE SCHEMA tools;`,
+          `CREATE TABLE orders (`,
+          `  id serial PRIMARY KEY,`,
+          `  widget_id int REFERENCES widgets(id),`,
+          `  gadget_id int REFERENCES gadgets(id),`,
+          `  tool_id int REFERENCES tools(id)`,
+          `);`,
+        ].join('\n')
+      );
+
+      cg = await CodeGraph.init(tempDir, { index: true });
+      cg.resolveReferences();
+
+      for (const name of ['widgets', 'gadgets', 'tools']) {
+        const nonTable = cg
+          .getNodesByName(name)
+          .find((n) => n.kind !== 'class' && n.kind !== 'file');
+        expect(nonTable).toBeDefined();
+        const callers = cg.getCallers(nonTable!.id);
+        expect(callers.some((c) => c.node.name === 'orders')).toBe(false);
+      }
+    });
+
+    it('resolves CALL/EXEC from one procedure to another end-to-end', async () => {
+      fs.writeFileSync(
+        path.join(tempDir, 'worker.sql'),
+        `CREATE PROCEDURE do_work() LANGUAGE plpgsql AS $$\nBEGIN\n  NULL;\nEND;\n$$;\n`
+      );
+      fs.writeFileSync(
+        path.join(tempDir, 'caller.sql'),
+        `CREATE PROCEDURE caller() LANGUAGE plpgsql AS $$\nBEGIN\n  CALL do_work();\nEND;\n$$;\n`
+      );
+
+      cg = await CodeGraph.init(tempDir, { index: true });
+      cg.resolveReferences();
+
+      const worker = cg.getNodesByKind('function').find((n) => n.name === 'do_work');
+      const caller = cg.getNodesByKind('function').find((n) => n.name === 'caller');
+      expect(worker).toBeDefined();
+      expect(caller).toBeDefined();
+      const callees = cg.getCallees(caller!.id);
+      expect(callees.some((c) => c.node.id === worker!.id)).toBe(true);
+    });
+
+    it('prefers the call-site file when two same-named tables exist in different files', async () => {
+      fs.mkdirSync(path.join(tempDir, 'a'));
+      fs.mkdirSync(path.join(tempDir, 'b'));
+      fs.writeFileSync(path.join(tempDir, 'a', 'schema.sql'), `CREATE TABLE items (id serial PRIMARY KEY);\n`);
+      // The referencing FK lives in the SAME file as one of the two same-named
+      // tables — preferCallSiteFile's same-file signal is what disambiguates
+      // which `items` the ref means; a cross-file (but same-directory) ref
+      // would stay genuinely ambiguous and is out of scope here.
+      fs.writeFileSync(
+        path.join(tempDir, 'b', 'schema.sql'),
+        `CREATE TABLE items (id serial PRIMARY KEY);\nCREATE TABLE orders (\n  id serial PRIMARY KEY,\n  item_id int REFERENCES ITEMS(id)\n);\n`
+      );
+
+      cg = await CodeGraph.init(tempDir, { index: true });
+      cg.resolveReferences();
+
+      const bItems = cg.getNodesByKind('class').find((n) => n.name === 'items' && n.filePath.includes('b/'));
+      expect(bItems).toBeDefined();
+      const callers = cg.getCallers(bItems!.id);
+      expect(callers.some((c) => c.node.name === 'orders')).toBe(true);
+    });
+  });
 });

@@ -50,6 +50,7 @@ const WASM_GRAMMAR_FILES: Record<GrammarLanguage, string> = {
   terraform: 'tree-sitter-terraform.wasm',
   arkts: 'tree-sitter-arkts.wasm',
   nix: 'tree-sitter-nix.wasm',
+  sql: 'tree-sitter-sql.wasm',
 };
 
 /**
@@ -170,6 +171,10 @@ export const EXTENSION_MAP: Record<string, Language> = {
   '.tf': 'terraform',
   '.tfvars': 'terraform',
   '.tofu': 'terraform',
+  // SQL: DDL/DML scripts and migration files. Vendored DerekStride/tree-sitter-sql
+  // grammar (multi-dialect: ANSI + PostgreSQL/MySQL/SQLite/T-SQL). (#85, #648)
+  '.sql': 'sql',
+  '.ddl': 'sql',
 };
 
 /**
@@ -287,10 +292,17 @@ export async function initGrammars(): Promise<void> {
  * (parser.c sha-matched against the crates.io tarball).
  * The kernel-grammar-parity test asserts this alignment; bump the crate and
  * the vendored wasm together.
+ *
+ * SQL: no prebuilt wasm exists anywhere for tree-sitter-sql (tree-sitter-wasms
+ * doesn't ship it, and the npm package has no wasm), so we vendor one built
+ * from DerekStride/tree-sitter-sql @ c2e1e08 (MIT), tree-sitter-cli 0.25.10
+ * (`generate` + `build --wasm`, ABI 15). Pinned past commit f548094 (Feb 11
+ * 2026), which added `create_procedure` support — see
+ * docs/grammars/tree-sitter-sql.md for full provenance + known grammar gaps.
  */
 const VENDORED_WASM_LANGS: ReadonlySet<GrammarLanguage> = new Set([
   'pascal', 'scala', 'lua', 'luau', 'csharp', 'r', 'cfml', 'cfscript', 'cfquery',
-  'cobol', 'vbnet', 'erlang', 'terraform', 'arkts', 'nix',
+  'cobol', 'vbnet', 'erlang', 'terraform', 'arkts', 'nix', 'sql',
   'typescript', 'tsx', 'javascript', 'jsx', 'java', 'python', 'go',
   // R7a (C/C++ kernel port prep): tree-sitter-c v0.24.2 (b780e47) +
   // tree-sitter-cpp v0.23.4 (f41e1a0), parser.c/scanner.c sha-matched against
@@ -614,6 +626,7 @@ export function getLanguageDisplayName(language: Language): string {
     erlang: 'Erlang',
     terraform: 'Terraform',
     arkts: 'ArkTS',
+    sql: 'SQL',
     unknown: 'Unknown',
   };
   return names[language] || language;

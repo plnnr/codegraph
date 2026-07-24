@@ -805,7 +805,15 @@ export class ReferenceResolver {
       ref.language === 'arkts' && ref.referenceName.startsWith('.')
         ? ref.referenceName.slice(1)
         : ref.referenceName;
+    // SQL identifiers case-fold (`Customers` ≡ `customers`), but `knownNames`
+    // is an exact-case Set built for every other (case-sensitive) language —
+    // a schema-qualified or differently-cased FK ref would always miss it and
+    // die here before ever reaching the SQL case-insensitive branch in
+    // matchReference. Skip the pre-filter for SQL; its own branch is a fast,
+    // gated lowercase-index lookup that returns null just as cheaply on a
+    // true miss.
     if (
+      ref.language !== 'sql' &&
       !isNixPathImportRef(ref) &&
       !this.hasAnyPossibleMatch(existenceName) &&
       !this.matchesAnyImport(ref) &&
